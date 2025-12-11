@@ -106,6 +106,16 @@ export class PhysicsVehicle
         })
         this.chassis.physical = object.physical
         this.chassis.mass = this.chassis.physical.body.mass()
+        
+        // Mark vehicle body for character controller filtering
+        if(this.chassis.physical.body.userData)
+        {
+            this.chassis.physical.body.userData.isVehicle = true
+        }
+        else
+        {
+            this.chassis.physical.body.userData = { isVehicle: true }
+        }
     }
 
     setWheels()

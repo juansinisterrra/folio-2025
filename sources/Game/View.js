@@ -1,4 +1,5 @@
 import * as THREE from 'three/webgpu'
+import { Player } from './Player.js'
 import CameraControls from 'camera-controls'
 import { Game } from './Game.js'
 import { clamp, lerp, remap, smoothstep } from './utilities/maths.js'
@@ -710,6 +711,12 @@ export class View
 
         // Radius
         const radiusMax = this.spherical.radius.edges.max + this.ratioOverflow * this.spherical.radius.nonIdealRatioOffset
+
+        // Rotate with vehicle
+        if(this.game.player.state === Player.STATE_DEFAULT)
+        {
+            this.spherical.theta = this.game.physicalVehicle.yRotation + Math.PI
+        }
         this.spherical.radius.current = lerp(this.spherical.radius.edges.min, radiusMax, 1 - this.zoom.smoothedRatio)
         this.spherical.offset.setFromSphericalCoords(this.spherical.radius.current, this.spherical.phi, this.spherical.theta)
 

@@ -9,6 +9,7 @@ export class Player
 {
     static STATE_DEFAULT = 1
     static STATE_LOCKED = 2
+    static STATE_WALKING = 3
 
     constructor()
     {
@@ -28,6 +29,15 @@ export class Player
         this.position2 = new THREE.Vector2(this.position.x, this.position.z)
         this.rotationY = 0
 
+        // Walking state
+        this.walking = {
+            moveDirection: new THREE.Vector3(),
+            walkSpeed: 5,
+            runSpeed: 8,
+            isRunning: false,
+            velocity: new THREE.Vector3()
+        }
+
         this.setSounds()
         this.setInputs()
         this.setDistanceDriven()
@@ -35,6 +45,7 @@ export class Player
         // this.setBackWheel()
         this.setFlip()
         this.setTimePlayed()
+        this.setWalkingCharacter()
 
         this.game.physicalVehicle.chassis.physical.initialState.position.x = respawn.position.x
         this.game.physicalVehicle.chassis.physical.initialState.position.y = respawn.position.y
@@ -257,6 +268,19 @@ export class Player
                 this.honk()
         })
 
+        // Enter/Exit Vehicle
+        this.game.inputs.addActions([
+            { name: 'toggleWalk', categories: [ 'wandering', 'racing', 'cinematic' ], keys: [ 'Keyboard.KeyX', 'Gamepad.circle' ] },
+        ])
+
+        this.game.inputs.events.on('toggleWalk', (action) =>
+        {
+            if(action.justPressed)
+            {
+                this.toggleWalkMode()
+            }
+        })
+
         // Suspensions
         const suspensionsUpdate = () =>
         {
@@ -466,6 +490,121 @@ export class Player
         }, 1000)
     }
 
+    setWalkingCharacter()
+    {
+        // Create character controller using Rapier
+        const characterHeight = 1.8
+        const characterRadius = 0.3
+        
+        // Create kinematic body for character
+        const rigidBodyDesc = this.game.RAPIER.RigidBodyDesc.kinematicPositionBased()
+            .setTranslation(this.position.x, this.position.y + characterHeight * 0.5, this.position.z)
+        
+        this.walking.body = this.game.physics.world.createRigidBody(rigidBodyDesc)
+        
+        // Create capsule collider for character
+        const colliderDesc = this.game.RAPIER.ColliderDesc.capsule(characterHeight * 0.5 - characterRadius, characterRadius)
+            .setCollisionGroups(this.game.physics.categories.object)
+            .setFriction(0.2)
+            .setRestitution(0.1)
+        
+        this.walking.collider = this.game.physics.world.createCollider(colliderDesc, this.walking.body)
+        
+        // Store initial position
+        this.walking.body.userData = { isCharacter: true }
+        
+        // Character controller for ground detection
+        this.walking.controller = this.game.physics.world.createCharacterController(0.1)
+        this.walking.controller.setApplyImpulsesToDynamicBodies(true)
+        this.walking.controller.setMaxSlopeClimbAngle(Math.PI / 4)
+        this.walking.controller.setMinSlopeSlideAngle(Math.PI / 6)
+        
+        // Create visual representation
+        this.setWalkingVisual(characterHeight, characterRadius)
+    }
+
+    setWalkingVisual(characterHeight, characterRadius)
+    {
+        // Create a simple capsule mesh for the character (using cylinder + spheres)
+        const group = new THREE.Group()
+        
+        // Body (cylinder)
+        const bodyGeometry = new THREE.CylinderGeometry(characterRadius, characterRadius, characterHeight - characterRadius * 2, 16)
+        const bodyMaterial = new THREE.MeshLambertNodeMaterial({ color: 0x00ff00 })
+        const bodyMesh = new THREE.Mesh(bodyGeometry, bodyMaterial)
+        bodyMesh.position.y = 0
+        group.add(bodyMesh)
+        
+        // Top sphere
+        const topGeometry = new THREE.SphereGeometry(characterRadius, 16, 16)
+        const topMesh = new THREE.Mesh(topGeometry, bodyMaterial)
+        topMesh.position.y = (characterHeight - characterRadius * 2) * 0.5
+        group.add(topMesh)
+        
+        // Bottom sphere
+        const bottomMesh = new THREE.Mesh(topGeometry, bodyMaterial)
+        bottomMesh.position.y = -(characterHeight - characterRadius * 2) * 0.5
+        group.add(bottomMesh)
+        
+        this.walking.mesh = group
+        this.walking.mesh.castShadow = true
+        this.walking.mesh.receiveShadow = true
+        this.walking.mesh.visible = false // Hidden by default
+        
+        // Update materials for all meshes
+        group.traverse((child) => {
+            if(child.isMesh)
+            {
+                this.game.materials.updateObject(child)
+                child.castShadow = true
+                child.receiveShadow = true
+            }
+        })
+        
+        this.game.scene.add(this.walking.mesh)
+    }
+
+    toggleWalkMode()
+    {
+        if(this.state === Player.STATE_WALKING)
+        {
+            // Exit walking mode, enter vehicle
+            this.state = Player.STATE_DEFAULT
+            
+            // Hide character mesh
+            if(this.walking.mesh)
+                this.walking.mesh.visible = false
+            
+            // Position vehicle near character
+            const vehiclePosition = this.position.clone()
+            vehiclePosition.y = this.position.y + 0.5
+            this.game.physicalVehicle.moveTo(vehiclePosition, this.rotationY)
+        }
+        else if(this.state === Player.STATE_DEFAULT)
+        {
+            // Exit vehicle, enter walking mode
+            this.state = Player.STATE_WALKING
+            
+            // Show character mesh
+            if(this.walking.mesh)
+                this.walking.mesh.visible = true
+            
+            // Position character near vehicle
+            const characterPosition = this.game.physicalVehicle.position.clone()
+            characterPosition.y = characterPosition.y + 0.5
+            
+            // Update character body position
+            this.walking.body.setNextKinematicTranslation({
+                x: characterPosition.x,
+                y: characterPosition.y,
+                z: characterPosition.z
+            })
+            
+            this.position.copy(characterPosition)
+            this.position2.set(this.position.x, this.position.z)
+        }
+    }
+
     respawn(respawnName = null, callback = null)
     {
         this.game.overlay.show(() =>
@@ -521,6 +660,14 @@ export class Player
 
     updatePrePhysics()
     {
+        if(this.state === Player.STATE_WALKING)
+        {
+            // Walking mode - handle character movement
+            this.updateWalkingPrePhysics()
+            return
+        }
+
+        // Vehicle mode
         this.accelerating = 0
         this.steering = 0
         this.boosting = 0
@@ -598,8 +745,147 @@ export class Player
         }
     }
 
+    updateWalkingPrePhysics()
+    {
+        // Reset movement direction
+        this.walking.moveDirection.set(0, 0, 0)
+        this.walking.isRunning = false
+
+        // Get camera forward direction (projected on XZ plane)
+        const cameraForward = new THREE.Vector3()
+        this.game.view.camera.getWorldDirection(cameraForward)
+        cameraForward.y = 0
+        cameraForward.normalize()
+
+        // Get camera right direction (projected on XZ plane)
+        const cameraRight = new THREE.Vector3()
+        cameraRight.crossVectors(cameraForward, new THREE.Vector3(0, 1, 0))
+        cameraRight.normalize()
+
+        // Movement input
+        let moveX = 0
+        let moveZ = 0
+
+        if(this.game.inputs.actions.get('forward').active)
+            moveZ += this.game.inputs.actions.get('forward').value
+        if(this.game.inputs.actions.get('backward').active)
+            moveZ -= this.game.inputs.actions.get('backward').value
+        if(this.game.inputs.actions.get('right').active)
+            moveX += this.game.inputs.actions.get('right').value
+        if(this.game.inputs.actions.get('left').active)
+            moveX -= this.game.inputs.actions.get('left').value
+
+        // Check for running (boost key)
+        if(this.game.inputs.actions.get('boost').active)
+            this.walking.isRunning = true
+
+        // Calculate movement direction relative to camera
+        if(moveX !== 0 || moveZ !== 0)
+        {
+            this.walking.moveDirection.addScaledVector(cameraForward, moveZ)
+            this.walking.moveDirection.addScaledVector(cameraRight, moveX)
+            this.walking.moveDirection.normalize()
+
+            // Update rotation Y to face movement direction
+            this.rotationY = Math.atan2(this.walking.moveDirection.z, this.walking.moveDirection.x)
+        }
+
+        // Apply movement
+        const speed = this.walking.isRunning ? this.walking.runSpeed : this.walking.walkSpeed
+        const desiredVelocity = this.walking.moveDirection.multiplyScalar(speed)
+        
+        // Get current position
+        const currentTranslation = this.walking.body.translation()
+        
+        // Calculate desired movement
+        const deltaTime = this.game.ticker.deltaScaled
+        const newX = currentTranslation.x + desiredVelocity.x * deltaTime
+        const newZ = currentTranslation.z + desiredVelocity.z * deltaTime
+        
+        // Simple gravity - let physics handle ground collision
+        // The kinematic body will be pushed up by the floor collider
+        let newY = currentTranslation.y - 9.81 * deltaTime
+        
+        // Ensure character doesn't fall below a minimum height
+        if(newY < 0.5)
+        {
+            newY = 0.5
+        }
+        
+        // Update kinematic body position
+        this.walking.body.setNextKinematicTranslation({
+            x: newX,
+            y: newY,
+            z: newZ
+        })
+    }
+
     updatePostPhysics()
     {
+        if(this.state === Player.STATE_WALKING)
+        {
+            // Walking mode - update position from character body
+            const bodyTranslation = this.walking.body.translation()
+            this.position.set(bodyTranslation.x, bodyTranslation.y, bodyTranslation.z)
+            this.position2.set(this.position.x, this.position.z)
+            
+            // Update visual mesh position and rotation
+            if(this.walking.mesh)
+            {
+                this.walking.mesh.position.copy(this.position)
+                this.walking.mesh.rotation.y = this.rotationY
+            }
+            
+            // Reset on fall
+            if(this.position.y < -5)
+            {
+                const respawn = this.game.respawns.getDefault()
+                const respawnPos = {
+                    x: respawn.position.x,
+                    y: respawn.position.y + 1.8,
+                    z: respawn.position.z
+                }
+                this.walking.body.setNextKinematicTranslation(respawnPos)
+                this.position.set(respawnPos.x, respawnPos.y, respawnPos.z)
+                this.position2.set(this.position.x, this.position.z)
+            }
+
+            // View > Focus point
+            this.game.view.focusPoint.trackedPosition.copy(this.position)
+
+            // View > Speed lines (disabled when walking)
+            this.game.view.speedLines.strength = 0
+
+            // Tracks > Focus point
+            this.game.tracks.focusPoint.set(this.position.x, this.position.z)
+
+            // Inputs touch joystick
+            this.game.inputs.nipple.setCoordinates(this.position.x, this.position.y, this.position.z, this.rotationY)
+
+            // Time played
+            this.timePlayed.all += this.game.ticker.delta
+            this.timePlayed.session += this.game.ticker.delta
+
+            if(!this.timePlayed.achieved && this.timePlayed.session > this.game.dayCycles.duration)
+            {
+                this.timePlayed.achieved = true
+                this.game.achievements.setProgress('fullDay', 1)
+            }
+
+            // Sea achievement
+            const distanceToCenter = this.position2.length()
+            if(distanceToCenter > 120)
+                this.game.achievements.setProgress('sea', 1)
+
+            // Go high achievements
+            const elevation = Math.floor(this.position.y)
+            if(this.game.achievements.groups.get('goHigh') && elevation > this.game.achievements.groups.get('goHigh').progress)
+                this.game.achievements.setProgress('goHigh', elevation)
+
+            return
+        }
+
+        // Vehicle mode
         // Position
         this.position.copy(this.game.physicalVehicle.position)
         this.position2 = new THREE.Vector2(this.position.x, this.position.z)
